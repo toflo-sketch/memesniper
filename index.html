@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MemeSniper — démo</title>
+<style>
+:root{color-scheme:dark;--bg:#050607;--p:#111519;--l:#252c33;--t:#dce3e8;--m:#7d8994;--g:#35d07f;--r:#ff5468;--a:#ffc24b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px ui-monospace,Menlo,Consolas,monospace;padding:12px}
+header,.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}h1{font-size:20px;margin:0 auto 0 0}h2{font-size:14px;margin:0 0 8px}
+.badge{border:1px solid var(--a);color:var(--a);padding:3px 8px}
+button,input,select{font:inherit;background:var(--p);color:var(--t);border:1px solid var(--l);padding:8px;border-radius:4px}
+button{cursor:pointer}button:hover,:focus-visible{border-color:var(--a)}
+.bar{margin:12px 0}section,details{background:var(--p);border:1px solid var(--l);padding:10px;margin-bottom:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:1px;background:var(--l);margin-bottom:12px}
+.stats div{background:var(--p);padding:10px;color:var(--m)}.stats b{display:block;font-size:18px;color:var(--t)}
+.g,.stats b.g{color:var(--g)}.r,.stats b.r{color:var(--r)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+canvas{width:100%;height:170px}.x{overflow:auto;max-height:360px}table{width:100%;border-collapse:collapse;white-space:nowrap}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--l)}th{color:var(--m);font-weight:400}
+#cfg{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-top:10px}label{display:grid;gap:3px;color:var(--m)}
+#log{height:170px;overflow:auto;font-size:12px}
+</style></head><body>
+<header><h1>MemeSniper</h1><span class="badge">MODE DÉMO</span><span id="conn">● Hors ligne</span><span id="state">Bot arrêté</span></header>
+<div class="bar">
+<select id="mode" aria-label="Source des prix"><option value="reel">Cotations DexScreener</option><option value="sim">Simulation (prix FICTIFS)</option></select>
+<button id="start">Démarrer</button><button id="pause">Pause</button><button id="stop">Arrêter</button>
+<button id="close">Fermer les positions</button><button id="reset">Réinitialiser</button><button id="csv">Exporter CSV</button>
+</div>
+<p id="warn" class="g"></p>
+<div class="stats" id="stats"></div>
+<details><summary>Configuration</summary><div id="cfg"></div></details>
+<div class="two"><section><h2>Valeur du portefeuille (SOL)</h2><canvas id="eq"></canvas></section>
+<section><h2 id="ct">Prix : touchez un token</h2><canvas id="pc"></canvas></section></div>
+<section><h2>Positions ouvertes</h2><div class="x"><table id="pos"></table></div></section>
+<section><h2>Nouveaux tokens</h2><div class="x"><table id="tok"></table></div></section>
+<section><h2>Historique</h2><div class="x"><table id="his"></table></div></section>
+<section><h2>Journal</h2><div id="log"></div></section>
+<small>Les filtres ne garantissent aucune protection contre les arnaques, rug pulls ou honeypots. Aucun portefeuille, aucune clé, aucune transaction réelle.</small>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),KEY="memesniper-v1",API="https://api.dexscreener.com";
+const FIELDS=[["cap","Capital initial (SOL, après réinit.)",10],["buy","Montant par achat (SOL)",.1],["max","Positions max",5],["liq","Liquidité min ($)",5000],["vol","Volume 24 h min ($)",1000],["mcMin","Capitalisation min ($)",5000],["mcMax","Capitalisation max ($)",5000000],["chg","Variation 5 min min (%)",2],["age","Âge max (minutes)",1440],["slip","Slippage (%)",2],["fee","Frais par ordre (SOL)",.001],["freq","Actualisation (s, min 3)",5],["cool","Délai entre achats (s)",10],["tp","Take Profit (%)",30],["sl","Stop Loss (%)",15],["tr","Trailing Stop (%)",10],["loss","Perte max journalière (SOL)",1]];
+const defaults=()=>({...Object.fromEntries(FIELDS.map(f=>[f[0],f[2]])),trail:true,mode:"reel"});
+const fresh=c=>({cfg:c,cash:c.cap,start:c.cap,pos:{},hist:[],bought:[],eq:[c.cap],day:"",dayEq:c.cap});
+let S=fresh(defaults());
+try{const d=JSON.parse(localStorage.getItem(KEY));if(d&&d.cfg)S={...S,...d,cfg:{...defaults(),...d.cfg}}}catch(e){}
+let bot="off",tokens={},watch=[],busy=false,timer,lastBuy=0,lastDisc=0,backoff=0,gen=0,sel=null;
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){log("Sauvegarde impossible","r")}};
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const num=(v,d=3)=>v==null||!isFinite(v)?"?":Number(v).toFixed(d);
+const px=v=>v?Number(v).toPrecision(4):"?";
+const usd=v=>v==null?"?":"$"+Math.round(v).toLocaleString("fr-FR");
+function log(m,c=""){const d=document.createElement("div");d.className=c;d.textContent=new Date().toLocaleTimeString("fr-FR")+"  "+m;$("log").prepend(d);while($("log").children.length>200)$("log").lastChild.remove()}
+const value=p=>p.qty*p.last*(1-S.cfg.slip/100)-S.cfg.fee;
+const equity=()=>S.cash+Object.values(S.pos).reduce((a,p)=>a+value(p),0);
+const isFresh=t=>t&&Date.now()-t.ts<Math.max(20000,S.cfg.freq*3000);
+function checkDay(){const d=new Date().toDateString();if(S.day!==d){S.day=d;S.dayEq=equity()}}
+const lossHit=()=>S.dayEq-equity()>=S.cfg.loss;
+function suspect(t){const w=[];if(t.liq==null)w.push("liquidité manquante");if(t.vol==null)w.push("volume manquant");if(t.mc==null)w.push("capitalisation manquante");if(t.created==null)w.push("âge inconnu");if(t.chg==null)w.push("variation inconnue");if(t.chg>500)w.push("hausse extrême");if(t.liq&&t.mc/t.liq>50)w.push("liquidité faible / capi");return w}
+function reason(t){const c=S.cfg,w=suspect(t);
+if(S.bought.includes(t.a))return"Déjà acheté";if(w.length)return"⚠ "+w[0];
+if(t.liq<c.liq)return"Liquidité basse";if(t.vol<c.vol)return"Volume bas";if(t.mc<c.mcMin||t.mc>c.mcMax)return"Capi hors limites";
+if(t.chg<c.chg)return"Variation faible";if((Date.now()-t.created)/60000>c.age)return"Trop ancien";return"OK"}
+function buy(a,manual){const t=tokens[a],c=S.cfg,cost=c.buy+c.fee;checkDay();
+const no=!isFresh(t)?"cotation absente ou périmée":S.pos[a]||S.bought.includes(a)?"token déjà acheté":Object.keys(S.pos).length>=c.max?"limite de positions":cost>S.cash?"capital insuffisant":lossHit()?"perte journalière maximale atteinte":c.buy<=0?"montant invalide":"";
+if(no){if(manual)log("Achat refusé : "+no,"r");return}
+const entry=t.p*(1+c.slip/100);S.cash-=cost;S.bought.push(a);
+S.pos[a]={a,sym:t.sym,qty:c.buy/entry,entry,cost,last:t.p,peak:t.p,mode:c.mode};
+S.hist.unshift({date:new Date().toISOString(),type:"ACHAT",sym:t.sym,a,prix:entry,sol:-cost,pnl:"",motif:manual?"manuel":"filtres",source:c.mode});
+lastBuy=Date.now();log("Achat démo "+t.sym+" à "+px(entry)+" SOL");save()}
+function sell(a,why){const p=S.pos[a];if(!p)return;
+if(!isFresh(tokens[a])){log("Vente de "+p.sym+" impossible : pas de prix récent","r");return}
+const got=value(p),pnl=got-p.cost;S.cash+=got;delete S.pos[a];
+S.hist.unshift({date:new Date().toISOString(),type:"VENTE",sym:p.sym,a,prix:p.last*(1-S.cfg.slip/100),sol:got,pnl,motif:why,source:p.mode});
+log("Vente "+p.sym+" ("+why+") PnL "+num(pnl,4),pnl>=0?"g":"r");save()}
+function put(a,o){const h=tokens[a]?.h||[];h.push(o.p);if(h.length>120)h.shift();tokens[a]={...o,a,h,ts:Date.now()}}
+async function get(u){const r=await fetch(API+u,{signal:AbortSignal.timeout(8000)});if(!r.ok){if(r.status===429)backoff=Date.now()+60000;throw Error("HTTP "+r.status)}return r.json()}
+async function real(g){
+if(Date.now()-lastDisc>30000){const l=await get("/token-profiles/latest/v1");if(g!==gen)return;lastDisc=Date.now();
+watch=[...new Set([...l.filter(x=>x.chainId==="solana").map(x=>x.tokenAddress),...watch])].slice(0,60)}
+const ads=[...new Set([...Object.keys(S.pos),...watch])];
+for(let i=0;i<ads.length;i+=30){const list=await get("/tokens/v1/solana/"+ads.slice(i,i+30).join(","));if(g!==gen)return;
+const best={};for(const q of list){const a=q.baseToken?.address;if(q.quoteToken?.symbol!=="SOL"||!+q.priceNative)continue;if(!best[a]||(q.liquidity?.usd||0)>(best[a].liquidity?.usd||0))best[a]=q}
+for(const[a,q]of Object.entries(best))put(a,{name:q.baseToken.name,sym:q.baseToken.symbol,p:+q.priceNative,chg:q.priceChange?.m5,liq:q.liquidity?.usd,vol:q.volume?.h24,mc:q.marketCap,created:q.pairCreatedAt})}}
+function sim(){if(watch.length<8||Math.random()<.1){const n=Math.random().toString(36).slice(2,6).toUpperCase(),a="SIM-"+n+Date.now();watch.unshift(a);
+put(a,{name:"Fictif "+n,sym:"SIM"+n,p:1e-6*(1+Math.random()*9),chg:5,liq:3000+Math.random()*50000,vol:500+Math.random()*90000,mc:10000+Math.random()*900000,created:Date.now()})}
+watch=watch.slice(0,25);
+for(const a of new Set([...watch,...Object.keys(S.pos)])){const t=tokens[a]||{name:"Fictif",sym:S.pos[a].sym,p:S.pos[a].last,liq:10000,vol:5000,mc:50000,created:Date.now()};
+const m=(Math.random()-.48)*.12;put(a,{...t,p:t.p*(1+m),chg:m*100,vol:t.vol*1.01})}}
+function conn(t,c){$("conn").textContent="● "+t;$("conn").className=c}
+async function tick(){if(busy||Date.now()<backoff)return;busy=true;const g=gen;
+try{if(S.cfg.mode==="sim"){sim();conn("Simulation locale","")}else{await real(g);if(g===gen)conn("DexScreener connecté","g")}
+if(g===gen){checkDay();
+for(const p of Object.values(S.pos)){const t=tokens[p.a];if(!isFresh(t))continue;p.last=t.p;p.peak=Math.max(p.peak,t.p);
+if(bot==="off")continue;const c=S.cfg,v=(t.p/p.entry-1)*100;
+if(v>=c.tp)sell(p.a,"Take Profit");else if(v<=-c.sl)sell(p.a,"Stop Loss");else if(c.trail&&p.peak>p.entry&&t.p<=p.peak*(1-c.tr/100))sell(p.a,"Trailing Stop")}
+if(bot==="on"&&Date.now()-lastBuy>=S.cfg.cool*1000){const a=watch.find(a=>isFresh(tokens[a])&&!S.pos[a]&&reason(tokens[a])==="OK");if(a)buy(a)}
+S.eq.push(equity());if(S.eq.length>300)S.eq.shift();save()}
+}catch(e){conn("Erreur réseau","r");log("API : "+e.message+" — réessai automatique, ou passez en simulation","r")}
+busy=false;render()}
+function loop(){clearTimeout(timer);if(bot==="off")return;timer=setTimeout(async()=>{await tick();loop()},Math.max(3,S.cfg.freq)*1000)}
+function setBot(s){bot=s;$("state").textContent={on:"Bot actif",pause:"En pause (ventes auto actives)",off:"Bot arrêté (aucun ordre auto)"}[s];log($("state").textContent);if(s==="on")tick();loop()}
+function draw(id,d){const c=$(id),w=c.width=c.clientWidth*2,h=c.height=340,x=c.getContext("2d");if(!d||d.length<2)return;
+const lo=Math.min(...d),hi=Math.max(...d),r=hi-lo||1;x.beginPath();d.forEach((v,i)=>x.lineTo(i/(d.length-1)*w,h-30-(v-lo)/r*(h-60)));
+x.strokeStyle=d.at(-1)>=d[0]?"#35d07f":"#ff5468";x.lineWidth=3;x.stroke();x.fillStyle="#7d8994";x.font="22px monospace";x.fillText(px(hi),4,22);x.fillText(px(lo),4,h-4)}
+const table=(id,head,rows)=>$(id).innerHTML="<tr>"+head.map(h=>"<th>"+h+"</th>").join("")+"</tr>"+(rows.join("")||'<tr><td colspan="12">Rien pour le moment.</td></tr>');
+const sign=(v,s="")=>`<span class="${v>=0?"g":"r"}">${num(v,s?1:4)}${s}</span>`;
+function render(){const open=Object.values(S.pos),eq=equity(),sold=S.hist.filter(h=>h.type==="VENTE"),real_=sold.reduce((a,h)=>a+h.pnl,0),lat=open.reduce((a,p)=>a+value(p)-p.cost,0);
+$("stats").innerHTML=[["Solde disponible",S.cash],["Capital total",eq],["PnL total",eq-S.start,1],["Réalisé",real_,1],["Latent",lat,1],["Trades",S.hist.length],["Réussite",sold.length?num(sold.filter(h=>h.pnl>0).length/sold.length*100,0)+" %":"—"]].map(([n,v,s])=>`<div>${n}<b class="${s?(v>=0?"g":"r"):""}">${typeof v==="number"?num(v,n==="Trades"?0:4):v}</b></div>`).join("");
+$("warn").textContent=S.cfg.mode==="sim"?"⚠ PRIX SYNTHÉTIQUES : tokens et cotations fictifs.":lossHit()?"Perte journalière maximale atteinte : achats bloqués.":"";$("warn").className=S.cfg.mode==="sim"||lossHit()?"r":"";
+table("pos",["Token","Entrée","Actuel","PnL SOL","TP","SL","Prix",""],open.map(p=>`<tr><td>${esc(p.sym)}</td><td>${px(p.entry)}</td><td>${px(p.last)}</td><td>${sign(value(p)-p.cost)}</td><td>${px(p.entry*(1+S.cfg.tp/100))}</td><td>${px(p.entry*(1-S.cfg.sl/100))}</td><td>${isFresh(tokens[p.a])?"à jour":"⚠ périmé"}</td><td><button data-sell="${esc(p.a)}">Vendre</button></td></tr>`));
+table("tok",["Token","Adresse","Prix SOL","5 min","Liquidité","Volume 24 h","Capi","Âge","Statut",""],watch.filter(a=>tokens[a]).map(a=>{const t=tokens[a];return`<tr data-sel="${esc(a)}"><td>${esc(t.sym)} <small>${esc(t.name)}</small></td><td title="${esc(a)}">${esc(a.slice(0,4)+"…"+a.slice(-4))}</td><td>${px(t.p)}</td><td>${t.chg==null?"?":sign(t.chg,"%")}</td><td>${usd(t.liq)}</td><td>${usd(t.vol)}</td><td>${usd(t.mc)}</td><td>${t.created?Math.round((Date.now()-t.created)/60000)+" min":"?"}</td><td>${isFresh(t)?esc(reason(t)):"Périmé"}</td><td><button data-buy="${esc(a)}">Acheter</button></td></tr>`}));
+table("his",["Heure","Type","Token","Prix","SOL","PnL","Motif","Source"],S.hist.slice(0,100).map(h=>`<tr><td>${new Date(h.date).toLocaleString("fr-FR")}</td><td>${h.type}</td><td>${esc(h.sym)}</td><td>${px(h.prix)}</td><td>${num(h.sol,4)}</td><td>${h.pnl===""?"":sign(h.pnl)}</td><td>${esc(h.motif)}</td><td>${esc(h.source)}</td></tr>`));
+draw("eq",S.eq);if(sel&&tokens[sel]){$("ct").textContent="Prix de "+tokens[sel].sym+" (SOL)";draw("pc",tokens[sel].h)}}
+$("cfg").innerHTML=FIELDS.map(([k,n])=>`<label>${n}<input type="number" min="0" step="any" data-k="${k}" value="${S.cfg[k]}"></label>`).join("")+`<label>Trailing Stop (après un gain)<input type="checkbox" data-k="trail" ${S.cfg.trail?"checked":""}></label>`;
+$("cfg").onchange=e=>{const i=e.target,k=i.dataset.k;if(k==="trail")S.cfg[k]=i.checked;else{const v=parseFloat(i.value);if(v>=0)S.cfg[k]=v;i.value=S.cfg[k]}save();loop();render()};
+$("mode").value=S.cfg.mode;
+$("mode").onchange=e=>{if(Object.keys(S.pos).length){e.target.value=S.cfg.mode;log("Fermez les positions avant de changer de source","r");return}gen++;S.cfg.mode=e.target.value;tokens={};watch=[];sel=null;lastDisc=0;save();tick()};
+$("start").onclick=()=>setBot("on");$("pause").onclick=()=>setBot("pause");$("stop").onclick=()=>setBot("off");
+$("close").onclick=async()=>{await tick();Object.keys(S.pos).forEach(a=>sell(a,"fermeture globale"));render()};
+$("reset").onclick=()=>{if(!confirm("Effacer capital, positions et historique ?"))return;setBot("off");gen++;S=fresh(S.cfg);save();render()};
+$("csv").onclick=()=>{const k=["date","type","sym","a","prix","sol","pnl","motif","source"];const cell=v=>{let s=String(v);if(typeof v==="string"&&/^[=+\-@]/.test(s))s="'"+s;return'"'+s.replace(/"/g,'""')+'"'};
+const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+[k,...S.hist.map(h=>k.map(x=>h[x]))].map(r=>r.map(cell).join(";")).join("\n")],{type:"text/csv"}));a.download="trades-demo.csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+document.onclick=e=>{const b=e.target.closest("[data-buy],[data-sell],[data-sel]");if(!b)return;const d=b.dataset;if(d.buy)buy(d.buy,true);else if(d.sell)sell(d.sell,"manuel");else sel=d.sel;render()};
+render();tick();
+</script></body></html>
