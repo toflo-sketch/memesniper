@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MemeSniper — démo</title>
+<title>MemeSniper 2.0 — démo</title>
 <style>
 :root{color-scheme:dark;--bg:#050607;--p:#111519;--l:#252c33;--t:#dce3e8;--m:#7d8994;--g:#35d07f;--r:#ff5468;--a:#ffc24b}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px ui-monospace,Menlo,Consolas,monospace;padding:12px}
@@ -18,13 +18,13 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--l)}th{color:
 #cfg{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-top:10px}label{display:grid;gap:3px;color:var(--m)}
 #log{height:170px;overflow:auto;font-size:12px}
 </style></head><body>
-<header><h1>MemeSniper</h1><span class="badge">MODE DÉMO</span><span id="conn">● Hors ligne</span><span id="state">Bot arrêté</span></header>
+<header><h1>MemeSniper 2.0</h1><span class="badge">MODE DÉMO</span><span id="conn">● Hors ligne</span><span id="state">Bot arrêté</span></header>
 <div class="bar">
 <select id="mode" aria-label="Source des prix"><option value="reel">Cotations DexScreener</option><option value="sim">Simulation (prix FICTIFS)</option></select>
 <button id="start">Démarrer</button><button id="pause">Pause</button><button id="stop">Arrêter</button>
 <button id="close">Fermer les positions</button><button id="reset">Réinitialiser</button><button id="csv">Exporter CSV</button>
 </div>
-<p id="warn" class="g"></p>
+<p id="warn" class="g"></p><p id="scan"></p>
 <div class="stats" id="stats"></div>
 <details><summary>Configuration</summary><div id="cfg"></div></details>
 <div class="two"><section><h2>Valeur du portefeuille (SOL)</h2><canvas id="eq"></canvas></section>
@@ -73,10 +73,23 @@ S.hist.unshift({date:new Date().toISOString(),type:"VENTE",sym:p.sym,a,prix:p.la
 log("Vente "+p.sym+" ("+why+") PnL "+num(pnl,4),pnl>=0?"g":"r");save()}
 function put(a,o){const h=tokens[a]?.h||[];h.push(o.p);if(h.length>120)h.shift();tokens[a]={...o,a,h,ts:Date.now()}}
 async function get(u){const r=await fetch(API+u,{signal:AbortSignal.timeout(8000)});if(!r.ok){if(r.status===429)backoff=Date.now()+60000;throw Error("HTTP "+r.status)}return r.json()}
-async function real(g){
+let ws,wsTry=0,lastGecko=0,cursor=0,found=0;
+const known=new Set();
+function add(a){if(!a||known.has(a))return;known.add(a);found++;watch.unshift(a);
+while(watch.length>1500){const old=watch.pop();if(!S.pos[old])delete tokens[old]}}
+function stream(){if(ws&&ws.readyState<2||Date.now()-wsTry<15000)return;wsTry=Date.now();
+ws=new WebSocket("wss://pumpportal.fun/api/data");
+ws.onopen=()=>{ws.send(JSON.stringify({method:"subscribeNewToken"}));log("Flux pump.fun connecté","g")};
+ws.onmessage=e=>{try{const d=JSON.parse(e.data);if(S.cfg.mode==="reel"&&d.mint)add(d.mint)}catch(x){}};
+ws.onclose=()=>log("Flux pump.fun coupé","r")}
+async function gecko(){if(Date.now()-lastGecko<20000)return;lastGecko=Date.now();
+try{const r=await fetch("https://api.geckoterminal.com/api/v2/networks/solana/new_pools",{signal:AbortSignal.timeout(8000)});if(!r.ok)throw Error("HTTP "+r.status);
+for(const p of (await r.json()).data)add(p.relationships?.base_token?.data?.id?.replace("solana_",""))}catch(e){log("GeckoTerminal : "+e.message,"r")}}
+async function real(g){stream();await gecko();
 if(Date.now()-lastDisc>30000){const l=await get("/token-profiles/latest/v1");if(g!==gen)return;lastDisc=Date.now();
-watch=[...new Set([...l.filter(x=>x.chainId==="solana").map(x=>x.tokenAddress),...watch])].slice(0,60)}
-const ads=[...new Set([...Object.keys(S.pos),...watch])];
+l.filter(x=>x.chainId==="solana").forEach(x=>add(x.tokenAddress))}
+const rest=watch.slice(60);if(cursor>=rest.length)cursor=0;
+const ads=[...new Set([...Object.keys(S.pos),...watch.slice(0,60),...rest.slice(cursor,cursor+120)])];cursor+=120;
 for(let i=0;i<ads.length;i+=30){const list=await get("/tokens/v1/solana/"+ads.slice(i,i+30).join(","));if(g!==gen)return;
 const best={};for(const q of list){const a=q.baseToken?.address;if(q.quoteToken?.symbol!=="SOL"||!+q.priceNative)continue;if(!best[a]||(q.liquidity?.usd||0)>(best[a].liquidity?.usd||0))best[a]=q}
 for(const[a,q]of Object.entries(best))put(a,{name:q.baseToken.name,sym:q.baseToken.symbol,p:+q.priceNative,chg:q.priceChange?.m5,liq:q.liquidity?.usd,vol:q.volume?.h24,mc:q.marketCap,created:q.pairCreatedAt})}}
@@ -103,17 +116,17 @@ const lo=Math.min(...d),hi=Math.max(...d),r=hi-lo||1;x.beginPath();d.forEach((v,
 x.strokeStyle=d.at(-1)>=d[0]?"#35d07f":"#ff5468";x.lineWidth=3;x.stroke();x.fillStyle="#7d8994";x.font="22px monospace";x.fillText(px(hi),4,22);x.fillText(px(lo),4,h-4)}
 const table=(id,head,rows)=>$(id).innerHTML="<tr>"+head.map(h=>"<th>"+h+"</th>").join("")+"</tr>"+(rows.join("")||'<tr><td colspan="12">Rien pour le moment.</td></tr>');
 const sign=(v,s="")=>`<span class="${v>=0?"g":"r"}">${num(v,s?1:4)}${s}</span>`;
-function render(){const open=Object.values(S.pos),eq=equity(),sold=S.hist.filter(h=>h.type==="VENTE"),real_=sold.reduce((a,h)=>a+h.pnl,0),lat=open.reduce((a,p)=>a+value(p)-p.cost,0);
+function render(){$("scan").textContent=S.cfg.mode==="reel"?"Jetons détectés : "+found+" · suivis : "+watch.length+" · cotés : "+watch.filter(a=>tokens[a]).length:"";const open=Object.values(S.pos),eq=equity(),sold=S.hist.filter(h=>h.type==="VENTE"),real_=sold.reduce((a,h)=>a+h.pnl,0),lat=open.reduce((a,p)=>a+value(p)-p.cost,0);
 $("stats").innerHTML=[["Solde disponible",S.cash],["Capital total",eq],["PnL total",eq-S.start,1],["Réalisé",real_,1],["Latent",lat,1],["Trades",S.hist.length],["Réussite",sold.length?num(sold.filter(h=>h.pnl>0).length/sold.length*100,0)+" %":"—"]].map(([n,v,s])=>`<div>${n}<b class="${s?(v>=0?"g":"r"):""}">${typeof v==="number"?num(v,n==="Trades"?0:4):v}</b></div>`).join("");
 $("warn").textContent=S.cfg.mode==="sim"?"⚠ PRIX SYNTHÉTIQUES : tokens et cotations fictifs.":lossHit()?"Perte journalière maximale atteinte : achats bloqués.":"";$("warn").className=S.cfg.mode==="sim"||lossHit()?"r":"";
 table("pos",["Token","Entrée","Actuel","PnL SOL","TP","SL","Prix",""],open.map(p=>`<tr><td>${esc(p.sym)}</td><td>${px(p.entry)}</td><td>${px(p.last)}</td><td>${sign(value(p)-p.cost)}</td><td>${px(p.entry*(1+S.cfg.tp/100))}</td><td>${px(p.entry*(1-S.cfg.sl/100))}</td><td>${isFresh(tokens[p.a])?"à jour":"⚠ périmé"}</td><td><button data-sell="${esc(p.a)}">Vendre</button></td></tr>`));
-table("tok",["Token","Adresse","Prix SOL","5 min","Liquidité","Volume 24 h","Capi","Âge","Statut",""],watch.filter(a=>tokens[a]).map(a=>{const t=tokens[a];return`<tr data-sel="${esc(a)}"><td>${esc(t.sym)} <small>${esc(t.name)}</small></td><td title="${esc(a)}">${esc(a.slice(0,4)+"…"+a.slice(-4))}</td><td>${px(t.p)}</td><td>${t.chg==null?"?":sign(t.chg,"%")}</td><td>${usd(t.liq)}</td><td>${usd(t.vol)}</td><td>${usd(t.mc)}</td><td>${t.created?Math.round((Date.now()-t.created)/60000)+" min":"?"}</td><td>${isFresh(t)?esc(reason(t)):"Périmé"}</td><td><button data-buy="${esc(a)}">Acheter</button></td></tr>`}));
+table("tok",["Token","Adresse","Prix SOL","5 min","Liquidité","Volume 24 h","Capi","Âge","Statut",""],watch.filter(a=>tokens[a]).slice(0,150).map(a=>{const t=tokens[a];return`<tr data-sel="${esc(a)}"><td>${esc(t.sym)} <small>${esc(t.name)}</small></td><td title="${esc(a)}">${esc(a.slice(0,4)+"…"+a.slice(-4))}</td><td>${px(t.p)}</td><td>${t.chg==null?"?":sign(t.chg,"%")}</td><td>${usd(t.liq)}</td><td>${usd(t.vol)}</td><td>${usd(t.mc)}</td><td>${t.created?Math.round((Date.now()-t.created)/60000)+" min":"?"}</td><td>${isFresh(t)?esc(reason(t)):"Périmé"}</td><td><button data-buy="${esc(a)}">Acheter</button></td></tr>`}));
 table("his",["Heure","Type","Token","Prix","SOL","PnL","Motif","Source"],S.hist.slice(0,100).map(h=>`<tr><td>${new Date(h.date).toLocaleString("fr-FR")}</td><td>${h.type}</td><td>${esc(h.sym)}</td><td>${px(h.prix)}</td><td>${num(h.sol,4)}</td><td>${h.pnl===""?"":sign(h.pnl)}</td><td>${esc(h.motif)}</td><td>${esc(h.source)}</td></tr>`));
 draw("eq",S.eq);if(sel&&tokens[sel]){$("ct").textContent="Prix de "+tokens[sel].sym+" (SOL)";draw("pc",tokens[sel].h)}}
 $("cfg").innerHTML=FIELDS.map(([k,n])=>`<label>${n}<input type="number" min="0" step="any" data-k="${k}" value="${S.cfg[k]}"></label>`).join("")+`<label>Trailing Stop (après un gain)<input type="checkbox" data-k="trail" ${S.cfg.trail?"checked":""}></label>`;
 $("cfg").onchange=e=>{const i=e.target,k=i.dataset.k;if(k==="trail")S.cfg[k]=i.checked;else{const v=parseFloat(i.value);if(v>=0)S.cfg[k]=v;i.value=S.cfg[k]}save();loop();render()};
 $("mode").value=S.cfg.mode;
-$("mode").onchange=e=>{if(Object.keys(S.pos).length){e.target.value=S.cfg.mode;log("Fermez les positions avant de changer de source","r");return}gen++;S.cfg.mode=e.target.value;tokens={};watch=[];sel=null;lastDisc=0;save();tick()};
+$("mode").onchange=e=>{if(Object.keys(S.pos).length){e.target.value=S.cfg.mode;log("Fermez les positions avant de changer de source","r");return}gen++;S.cfg.mode=e.target.value;ws?.close();wsTry=0;known.clear();found=0;cursor=0;tokens={};watch=[];sel=null;lastDisc=0;save();tick()};
 $("start").onclick=()=>setBot("on");$("pause").onclick=()=>setBot("pause");$("stop").onclick=()=>setBot("off");
 $("close").onclick=async()=>{await tick();Object.keys(S.pos).forEach(a=>sell(a,"fermeture globale"));render()};
 $("reset").onclick=()=>{if(!confirm("Effacer capital, positions et historique ?"))return;setBot("off");gen++;S=fresh(S.cfg);save();render()};
